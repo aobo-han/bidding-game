@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Any
 
 
@@ -79,55 +81,41 @@ class DeliberationResult:
 # Deliberation Cache — avoids repeated LLM calls for identical inputs
 # ═══════════════════════════════════════════════════════════════════════════════
 
-_deliberation_cache: dict[tuple, DeliberationResult] = {}
+_deliberation_cache: dict[str, DeliberationResult] = {}
 _MAX_CACHE_SIZE = 200
 
 
 def _cache_key(
     agent_role: str,
     state: Any,
-    private_view: dict,
-    persona: Any | None,
+    messages: list[dict[str, str]],
     model: str | None,
-) -> tuple:
-    """Build a hashable cache key from the deliberation inputs.
-
-    Intentionally coarse: same agent, same round, same offer, same budget
-    → same decision. Different resumes or jobs are handled by their levels
-    and salary ranges, not full text.
-    """
-    pv = private_view.get("private") or {}
-    pub = private_view.get("public") or {}
-    return (
-        agent_role,
-        state.round,
-        state.public_offer,
-        state.public_status,
-        getattr(state.job, "level", "") if hasattr(state, "job") else "",
-        getattr(state.job, "company", "") if hasattr(state, "job") else "",
-        getattr(state, "market_adjustment", 1.0),
-        getattr(state, "competition_intensity", 0.5),
-        getattr(persona, "archetype", "") if persona else "",
-        model or "",
-        # Key private-type fields that actually change decisions
-        pv.get("true_budget", 0) if isinstance(pv, dict) else 0,
-        round(pv.get("urgency", 0.5), 2) if isinstance(pv, dict) else 0.5,
-        pv.get("reservation_wage", 0) if isinstance(pv, dict) else 0,
-        pub.get("offer", 0) if isinstance(pub, dict) else 0,
-    )
+    provider_revision: int,
+) -> str:
+    """Hash exact model inputs within a game; never keep prompt text in keys."""
+    identity = {
+        "game_id": state.game_id,
+        "agent_role": agent_role,
+        "messages": messages,
+        "model": model,
+        "provider_revision": provider_revision,
+    }
+    encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _get_cached(key: tuple) -> DeliberationResult | None:
-    return _deliberation_cache.get(key)
+def _get_cached(key: str) -> DeliberationResult | None:
+    result = _deliberation_cache.get(key)
+    return deepcopy(result) if result is not None else None
 
 
-def _set_cached(key: tuple, result: DeliberationResult) -> None:
+def _set_cached(key: str, result: DeliberationResult) -> None:
     if len(_deliberation_cache) >= _MAX_CACHE_SIZE:
-        # Evict oldest ~25% — simple FIFO via pop of arbitrary key
+        # Dict insertion order makes this a bounded FIFO cache.
         for _ in range(_MAX_CACHE_SIZE // 4):
             if _deliberation_cache:
                 _deliberation_cache.pop(next(iter(_deliberation_cache)))
-    _deliberation_cache[key] = result
+    _deliberation_cache[key] = deepcopy(result)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -144,28 +132,32 @@ async def deliberate(
 ) -> DeliberationResult:
     """Run a full two-phase deliberation for the given agent.
 
-    Cached: identical inputs return instantly without LLM round-trip.
+    Cached: successful LLM results for identical inputs in the same game.
     Tries LLM-based deliberation first; falls back to rule-based on failure.
     """
-    key = _cache_key(agent_role, state, private_view, persona, model)
-    cached = _get_cached(key)
-    if cached is not None:
-        return cached
-
-    from llm.client import is_llm_available
+    from llm.client import get_provider_revision, is_llm_available
+    from llm.router import resolve_model
 
     if is_llm_available():
         try:
-            result = await _deliberate_llm(agent_role, state, private_view, persona, model=model)
+            resolved_model = resolve_model(model, "deliberation")
+            messages = _build_deliberation_prompt(agent_role, state, private_view, persona)
+            key = _cache_key(agent_role, state, messages, resolved_model, get_provider_revision())
+            cached = _get_cached(key)
+            if cached is not None:
+                return cached
+            result = await _deliberate_llm(
+                agent_role, state, private_view, persona, model=resolved_model, messages=messages
+            )
             if result is not None and result.evaluated_options:
                 _set_cached(key, result)
                 return result
         except Exception:
             pass
 
-    result = _deliberate_rules(agent_role, state, private_view, persona)
-    _set_cached(key, result)
-    return result
+    # A transient model failure must not pin later requests to stale fallback.
+    # CancelledError is intentionally not caught; cancelled calls publish no cache entry.
+    return _deliberate_rules(agent_role, state, private_view, persona)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -173,23 +165,14 @@ async def deliberate(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-async def _deliberate_llm(
+def _build_deliberation_prompt(
     agent_role: str,
     state: Any,
     private_view: dict,
     persona: Any | None = None,
-    model: str | None = None,
-) -> DeliberationResult | None:
-    """Single-call LLM deliberation: analyze + decide in one shot.
-
-    Previously two-phase (analyze → decide) with 2 separate LLM calls.
-    Now merged into one call to cut round-trip latency by ~50%.
-    """
-    from llm.client import call_llm_chat
-
+) -> list[dict[str, str]]:
+    """Build once so cache identity and the actual request share the same prompt."""
     messages = _build_phase1_prompt(agent_role, state, private_view, persona)
-
-    # Append decision requirement so LLM outputs analysis + final decision in one go
     decision_instruction = (
         "\n\n在完成上述分析后，你必须在输出末尾附加一个最终决策（JSON格式，不要markdown代码块）：\n"
         '{"action": "accept|counter_offer|offer|reject|signal", '
@@ -198,6 +181,23 @@ async def _deliberate_llm(
         '"confidence": <0.0-1.0>}'
     )
     messages[0]["content"] += decision_instruction
+    return messages
+
+
+async def _deliberate_llm(
+    agent_role: str,
+    state: Any,
+    private_view: dict,
+    persona: Any | None = None,
+    model: str | None = None,
+    *,
+    messages: list[dict[str, str]] | None = None,
+) -> DeliberationResult | None:
+    """Single-call LLM deliberation: analyze + decide in one shot."""
+    from llm.client import call_llm_chat
+
+    if messages is None:
+        messages = _build_deliberation_prompt(agent_role, state, private_view, persona)
 
     raw = await call_llm_chat(messages, temperature=0.3, max_retries=2, model=model, task_type="deliberation")
     if not raw:
