@@ -171,6 +171,7 @@ async def test_provider_replacement_during_call_is_not_reused(state, monkeypatch
         llm_client.register_chat_llm(lambda *args: "new provider")
         release.set()
         first = await asyncio.wait_for(first_request, timeout=1)
+        assert not deliberation._deliberation_cache
         second = await deliberation.deliberate("hr", state, {})
     finally:
         release.set()
@@ -270,3 +271,12 @@ def test_cache_is_bounded_and_evicted_results_are_not_shared():
         deliberation._set_cached(str(index), _result(str(index)))
     assert len(deliberation._deliberation_cache) <= deliberation._MAX_CACHE_SIZE
     assert deliberation._get_cached("0") is None
+
+
+def test_replacing_an_entry_in_a_full_cache_does_not_evict_other_advice():
+    for index in range(deliberation._MAX_CACHE_SIZE):
+        deliberation._set_cached(str(index), _result(str(index)))
+    deliberation._set_cached("0", _result("updated"))
+    assert len(deliberation._deliberation_cache) == deliberation._MAX_CACHE_SIZE
+    assert deliberation._get_cached("0").situation_assessment == "updated"
+    assert deliberation._get_cached("1").situation_assessment == "1"

@@ -196,8 +196,8 @@ npm run build
 ### Verified Baseline
 
 - Backend: **148 tests passed** with Python 3.11.9 on 2026-09-11.
-- Backend cache hardening: **168 tests passed** with Python 3.11.9 on 2026-12-15,
-  including 20 deliberation-cache regressions and a registered-provider round trip.
+- Backend cache hardening: **169 tests passed** with Python 3.11.9 on 2026-12-15,
+  including 21 deliberation-cache regressions and a registered-provider round trip.
 - Frontend: ESLint completed with 0 errors and 12 warnings; the Next.js production build completed successfully on 2026-09-11.
 - The automated test suite excludes `tests/manual/`, which contains optional service-level checks.
 - The repository is a competition prototype; it has not been validated as a production hiring or compensation system.
@@ -217,6 +217,7 @@ npm run build
 缓存键由完整提示词、生效模型和 provider 注册版本计算 SHA-256；不会把原始简历、
 提示词或 API key 写进缓存键。姓名/技能、信念、谈判历史或 persona 的变化，只要影响
 发送给模型的内容，就会重新计算。重新注册 provider 或修改任务模型配置也会失效旧结果。
+请求进行期间发生 provider 切换时，原请求仍可取得已完成的结果，但该结果不进入缓存。
 
 缓存读写都复制完整嵌套结果，调用方调整选项不会污染后续建议。临时请求失败、空选项
 或 provider 不可用时继续使用原来的规则 fallback，并且不缓存这次降级；下次请求可以

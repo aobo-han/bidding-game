@@ -110,12 +110,13 @@ def _get_cached(key: str) -> DeliberationResult | None:
 
 
 def _set_cached(key: str, result: DeliberationResult) -> None:
-    if len(_deliberation_cache) >= _MAX_CACHE_SIZE:
+    stored = deepcopy(result)
+    if key not in _deliberation_cache and len(_deliberation_cache) >= _MAX_CACHE_SIZE:
         # Dict insertion order makes this a bounded FIFO cache.
         for _ in range(_MAX_CACHE_SIZE // 4):
             if _deliberation_cache:
                 _deliberation_cache.pop(next(iter(_deliberation_cache)))
-    _deliberation_cache[key] = deepcopy(result)
+    _deliberation_cache[key] = stored
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -142,7 +143,8 @@ async def deliberate(
         try:
             resolved_model = resolve_model(model, "deliberation")
             messages = _build_deliberation_prompt(agent_role, state, private_view, persona)
-            key = _cache_key(agent_role, state, messages, resolved_model, get_provider_revision())
+            provider_revision = get_provider_revision()
+            key = _cache_key(agent_role, state, messages, resolved_model, provider_revision)
             cached = _get_cached(key)
             if cached is not None:
                 return cached
@@ -150,7 +152,10 @@ async def deliberate(
                 agent_role, state, private_view, persona, model=resolved_model, messages=messages
             )
             if result is not None and result.evaluated_options:
-                _set_cached(key, result)
+                # Internal retries can outlive a provider replacement. Return the
+                # completed response to its caller, but do not cache that mixed epoch.
+                if get_provider_revision() == provider_revision:
+                    _set_cached(key, result)
                 return result
         except Exception:
             pass
