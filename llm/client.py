@@ -17,23 +17,32 @@ logger = logging.getLogger("llm.client")
 _llm_callable: Callable[[str], str] | None = None
 _chat_callable: Callable[[list[dict[str, str]], float], str] | None = None
 _chat_stream_callable: Callable[[list[dict[str, str]], float], Generator[str, None, None]] | None = None
+_provider_revision = 0
+
+
+def get_provider_revision() -> int:
+    """Identity of the registered provider set, without exposing credentials."""
+    return _provider_revision
 
 
 def register_llm(fn: Callable[[str], str]) -> None:
-    global _llm_callable
+    global _llm_callable, _provider_revision
     _llm_callable = fn
+    _provider_revision += 1
     logger.info("LLM single-prompt provider registered: %s", getattr(fn, "__name__", fn.__class__.__name__))
 
 
 def register_chat_llm(fn: Callable[[list[dict[str, str]], float], str]) -> None:
-    global _chat_callable
+    global _chat_callable, _provider_revision
     _chat_callable = fn
+    _provider_revision += 1
     logger.info("LLM chat provider registered: %s", getattr(fn, "__name__", fn.__class__.__name__))
 
 
 def register_chat_stream_llm(fn: Callable[[list[dict[str, str]], float], Generator[str, None, None]]) -> None:
-    global _chat_stream_callable
+    global _chat_stream_callable, _provider_revision
     _chat_stream_callable = fn
+    _provider_revision += 1
     logger.info("LLM chat stream provider registered: %s", getattr(fn, "__name__", fn.__class__.__name__))
 
 

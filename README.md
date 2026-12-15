@@ -196,6 +196,8 @@ npm run build
 ### Verified Baseline
 
 - Backend: **148 tests passed** with Python 3.11.9 on 2026-09-11.
+- Backend cache hardening: **169 tests passed** with Python 3.11.9 on 2026-12-15,
+  including 21 deliberation-cache regressions and a registered-provider round trip.
 - Frontend: ESLint completed with 0 errors and 12 warnings; the Next.js production build completed successfully on 2026-09-11.
 - The automated test suite excludes `tests/manual/`, which contains optional service-level checks.
 - The repository is a competition prototype; it has not been validated as a production hiring or compensation system.
@@ -208,6 +210,29 @@ npm run build
 - **China-specific**: includes Chinese internet-company structures, levels, company tiers, age/stability signals, and talent-flow assumptions.
 - **Transparent boundaries**: simplified belief/equilibrium/What-if outputs are explicitly marked as explanatory or approximate.
 - **Ethical chip packaging**: UI language uses emphasize/reframe/downplay, with reputation consequences, rather than encouraging deception.
+
+### Deliberation Cache Isolation
+
+普通 `deliberate()` 调用只复用同一 `game_id` 下、实际模型请求内容相同的成功 LLM 结果。
+缓存键由完整提示词、生效模型和 provider 注册版本计算 SHA-256；不会把原始简历、
+提示词或 API key 写进缓存键。姓名/技能、信念、谈判历史或 persona 的变化，只要影响
+发送给模型的内容，就会重新计算。重新注册 provider 或修改任务模型配置也会失效旧结果。
+请求进行期间发生 provider 切换时，原请求仍可取得已完成的结果，但该结果不进入缓存。
+
+缓存读写都复制完整嵌套结果，调用方调整选项不会污染后续建议。临时请求失败、空选项
+或 provider 不可用时继续使用原来的规则 fallback，并且不缓存这次降级；下次请求可以
+重新尝试模型。取消会直接传播，不产生 fallback 缓存项。原有 LLM 调用层的重试策略不变。
+
+该缓存仍是进程内、最多 200 项的 FIFO 缓存。不同会话不共享建议，streaming 路径
+不使用它；同时发生的相同请求可能各调用一次模型，不提供跨请求去重或分布式缓存。
+缓存值仍包含模型给出的建议，哈希键不代表数据加密或身份隔离。规则核心、薪资计算和
+产品的解释性边界保持不变。
+
+仅验证这一层（无需密钥或网络）：
+
+```bash
+python -m pytest tests/test_deliberation_cache.py -q
+```
 
 ## Demo And Review Docs
 
