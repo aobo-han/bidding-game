@@ -1,6 +1,6 @@
 # Salary Negotiation Coach — 智聘创新AI+大赛
 
-[![CI](https://github.com/54123-phoenix/bidding-game/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/54123-phoenix/bidding-game/actions/workflows/ci.yml)
+[![CI](https://github.com/aobo-han/bidding-game/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aobo-han/bidding-game/actions/workflows/ci.yml)
 
 规则优先的多 Agent 薪资谈判教练，帮助求职者练习 HR 压价场景、理解对方信念，并生成下次面试可用的谈判备忘录。
 
