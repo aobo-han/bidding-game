@@ -14,9 +14,12 @@ from __future__ import annotations
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from models.schemas import AgentAction, BeliefState, GameState
+
+if TYPE_CHECKING:
+    from game.deliberation import DeliberationResult
 
 
 @dataclass
@@ -52,8 +55,6 @@ class BayesianPlayer(ABC):
         Phase 2 (Decide): Select the best option from the deliberation
         Phase 3 (Act): Build the final AgentAction with deliberation trace attached
         """
-        from datetime import datetime
-
         # Phase 1+2: Deliberate and select
         if self.config.use_llm:
             try:
@@ -75,8 +76,7 @@ class BayesianPlayer(ABC):
         Subclasses should override _build_deliberation_persona() and
         _build_deliberation_prompt() instead of this method.
         """
-        from datetime import datetime
-        from game.deliberation import deliberate, deliberation_to_dict
+        from game.deliberation import deliberate
 
         persona = self._get_persona() if hasattr(self, "_get_persona") else None
 
@@ -88,10 +88,30 @@ class BayesianPlayer(ABC):
             model=self.config.model,
         )
 
-        if not result.evaluated_options:
+        return self.action_from_deliberation(state, result)
+
+    def action_from_deliberation(
+        self, state: GameState, result: DeliberationResult,
+    ) -> AgentAction | None:
+        """Translate a decision into the engine's role-specific bid fields."""
+        from datetime import datetime
+        from game.deliberation import deliberation_to_dict
+
+        if not 0 <= result.selected_index < len(result.evaluated_options) or not 0 <= result.confidence <= 1:
             return None
 
         selected = result.evaluated_options[result.selected_index]
+        # The prompt calls both sides' amounts salary_amount. Keep the
+        # deliberation intact: it may also be returned from the model cache.
+        params = dict(selected.option.params)
+        if self.player_role in ("hr", "candidate"):
+            salary_key = "salary_offer" if self.player_role == "hr" else "salary_ask"
+            if params.get("salary_amount") is not None:
+                params[salary_key] = params.pop("salary_amount")
+            if selected.option.action_type in ("offer", "counter_offer"):
+                salary = params.get(salary_key)
+                if type(salary) is not int or salary <= 0:
+                    return None  # Fall back to the player's rules on malformed bids.
 
         # Build reasoning from deliberation
         reasoning = selected.opponent_projections[0].reasoning if selected.opponent_projections else ""
@@ -101,7 +121,7 @@ class BayesianPlayer(ABC):
         action = AgentAction(
             player=self.player_role,
             action_type=selected.option.action_type,
-            params=selected.option.params,
+            params=params,
             reasoning=reasoning,
             confidence=result.confidence,
             round=state.round,

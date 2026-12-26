@@ -99,17 +99,19 @@ class TypeInferrer:
         )
 
     @staticmethod
-    def infer_interviewer_type() -> InterviewerPrivateType:
+    def infer_interviewer_type(rng: random.Random | None = None) -> InterviewerPrivateType:
         """Create an interviewer with random individual differences."""
+        if rng is None:
+            rng = random.Random()
         return InterviewerPrivateType(
-            strictness=round(random.uniform(0.3, 0.7), 2),
+            strictness=round(rng.uniform(0.3, 0.7), 2),
             bias_vector={
-                "school_prestige": round(random.uniform(-0.2, 0.3), 2),
-                "big_company": round(random.uniform(-0.1, 0.25), 2),
-                "youth": round(random.uniform(-0.1, 0.2), 2),
+                "school_prestige": round(rng.uniform(-0.2, 0.3), 2),
+                "big_company": round(rng.uniform(-0.1, 0.25), 2),
+                "youth": round(rng.uniform(-0.1, 0.2), 2),
             },
-            preferred_skill_style=random.choice(["depth", "breadth", "balance"]),
-            risk_tolerance=round(random.uniform(0.2, 0.8), 2),
+            preferred_skill_style=rng.choice(["depth", "breadth", "balance"]),
+            risk_tolerance=round(rng.uniform(0.2, 0.8), 2),
         )
 
     @staticmethod

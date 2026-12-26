@@ -5,8 +5,8 @@ This page separates repository evidence from product claims. It is intended to m
 ## Repository Status
 
 - Product type: competition-oriented salary-negotiation coaching prototype.
-- Core behavior: deterministic rule-based simulation with optional LLM-assisted parsing and explanation.
-- Current branch at the time of this review: `upgrade/safe-refactor`; it should become `main` before the repository is featured.
+- Core behavior: rules resolve negotiation turns. A model can propose actions or explain the result. Use a fixed seed and `use_llm=False` for repeatable simulations.
+- The default branch is `main`. See [interactive route checks](tests/test_negotiation_turns.py) and [seeded replay checks](tests/test_game_replay.py) for runnable evidence.
 - Public history currently records one Git author (`phenix`) across incremental feature, fix, test, and documentation commits.
 
 ## Verified Evidence

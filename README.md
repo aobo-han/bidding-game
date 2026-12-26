@@ -4,7 +4,7 @@
 
 规则优先的多 Agent 薪资谈判教练，帮助求职者练习 HR 压价场景、理解对方信念，并生成下次面试可用的谈判备忘录。
 
-> Current scope: this is a competition-oriented prototype, not a production hiring decision system. The authoritative path is deterministic rule-based simulation. LLM features are optional and mainly used for parsing, deliberation text, and recap expression.
+> Current scope: this is a competition prototype for practice. Rules settle each round. Optional model responses can propose moves as well as parse inputs and explain outcomes.
 
 ## Why This Exists
 
@@ -179,10 +179,28 @@ npm run dev
 
 Open `http://localhost:3000`.
 
+### Replay a negotiation offline
+
+Run `python -m scripts.run_demo --single` from the repository root for a sample game.
+To compare strategies under the same conditions, call
+`BiddingGameEngine(seed=42).run(resume, job, use_llm=False)` with `await`.
+Each run starts a fresh random stream for the interviewer, HR persona, information
+cards and alternative timelines. With the same inputs, rules and reference date,
+the decisions and outcomes repeat. IDs and timestamps identify individual runs.
+Live model responses and unseeded interactive sessions are outside this guarantee.
+
+The REST and SSE endpoints apply the same rules to the same pair of actions.
+For example, a candidate ask of 760 and a counteroffer of 730 settle at 745
+under the 8% rule. The SSE `done` event ends deliberation; wait for
+`round_complete` or `game_over` for the saved result.
+
 ### Tests
 
 ```bash
 pytest tests/ -v
+
+# Offline: REST/SSE consistency, final event delivery and seeded replay
+python -m pytest tests/test_negotiation_turns.py tests/test_game_replay.py -q
 ```
 
 Frontend validation:
@@ -234,4 +252,4 @@ npm run build
 
 ## License
 
-This project is developed for the Alibaba Cloud 智聘创新AI+大赛. No open-source license has been granted yet; unless a license is added, the source remains all rights reserved by default.
+Developed for the Alibaba Cloud 智聘创新AI+大赛. Released under the [MIT License](LICENSE).

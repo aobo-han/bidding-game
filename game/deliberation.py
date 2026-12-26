@@ -203,12 +203,19 @@ async def _deliberate_llm(
     if not raw:
         return None
 
-    # Parse structured output
     options_data = _extract_options_from_text(raw)
-    decision_data = _parse_json_response(raw)
-
     if not options_data:
         return None
+    return _evaluate_options(raw, options_data)
+
+
+def _evaluate_options(raw: str, options_data: list[dict]) -> DeliberationResult:
+    """Select the same option regardless of how the reply arrived."""
+    # The option array may itself contain many JSON objects. Only the suffix
+    # can be the final decision. Without a decision, use the top-ranked option.
+    decision_data = _parse_json_response(raw.rsplit("</OPTIONS>", 1)[-1])
+    if not isinstance(decision_data, dict):
+        decision_data = {}
 
     # Build DeliberationResult
     evaluated = []
@@ -238,16 +245,22 @@ async def _deliberate_llm(
     evaluated.sort(key=lambda o: -o.expected_utility)
 
     # Determine selected index from Phase 2 decision
-    selected_action = decision_data.get("action", "counter_offer")
+    selected_action = decision_data.get("action")
     selected_salary = decision_data.get("salary_amount")
 
     selected_index = 0
+    closest = 6
     for i, opt in enumerate(evaluated):
-        if opt.option.action_type == selected_action:
-            opt_salary = opt.option.params.get("salary_amount") or opt.option.params.get("salary_offer")
-            if selected_salary is None or opt_salary == selected_salary or abs((opt_salary or 0) - (selected_salary or 0)) <= 5:
-                selected_index = i
-                break
+        if opt.option.action_type != selected_action:
+            continue
+        if selected_salary is None:
+            selected_index = i
+            break
+        opt_salary = opt.option.params.get("salary_amount") or opt.option.params.get("salary_offer")
+        if opt_salary is not None:
+            gap = abs(opt_salary - selected_salary)
+            if gap <= 5 and gap < closest:
+                selected_index, closest = i, gap
 
     # Extract situation assessment from raw text (first 3 paragraphs)
     paragraphs = [p.strip() for p in raw.split("\n\n") if p.strip()]
@@ -278,7 +291,7 @@ async def deliberate_stream(
     """Stream the deliberation process as SSE events.
 
     Single-call design: analysis + decision in one LLM call, halving latency.
-    The decision is auto-selected from the top-ranked option by expected_utility.
+    An explicit decision takes precedence over the top-ranked option.
 
     Yields dicts representing SSE events:
       {"type": "phase", "phase": "analyze"|"decide"}
@@ -287,11 +300,25 @@ async def deliberate_stream(
       {"type": "done", "result": {...}}
       {"type": "error", "message": "..."}
     """
+    async for step in deliberate_steps(agent_role, state, private_view, persona, model):
+        if isinstance(step, DeliberationResult):
+            yield {"type": "done", "result": deliberation_to_dict(step)}
+        else:
+            yield step
+
+
+async def deliberate_steps(
+    agent_role: str,
+    state: Any,
+    private_view: dict,
+    persona: Any | None = None,
+    model: str | None = None,
+):
+    """Yield progress events, then the original decision, before UI serialization."""
     from llm.client import call_llm_chat_stream, is_llm_available
 
     if not is_llm_available():
-        result = _deliberate_rules(agent_role, state, private_view, persona)
-        yield {"type": "done", "result": deliberation_to_dict(result)}
+        yield _deliberate_rules(agent_role, state, private_view, persona)
         return
 
     try:
@@ -315,13 +342,10 @@ async def deliberate_stream(
 
         if not raw.strip():
             yield {"type": "error", "message": "LLM未产生输出"}
-            result = _deliberate_rules(agent_role, state, private_view, persona)
-            yield {"type": "done", "result": deliberation_to_dict(result)}
+            yield _deliberate_rules(agent_role, state, private_view, persona)
             return
 
-        # Parse options and decision from the single response
         options_data = _extract_options_from_text(raw)
-        decision_data = _parse_json_response(raw)
 
         if options_data:
             simplified_options = []
@@ -341,64 +365,15 @@ async def deliberate_stream(
         yield {"type": "phase", "phase": "decide"}
 
         if options_data:
-            evaluated = []
-            for i, opt_data in enumerate(options_data):
-                evaluated.append(EvaluatedOption(
-                    option=DeliberationOption(
-                        action_type=opt_data.get("action", "counter_offer"),
-                        params={k: v for k, v in opt_data.items() if k not in ("action", "label")},
-                        label=opt_data.get("label", f"Option {i+1}"),
-                    ),
-                    opponent_projections=_parse_projections(opt_data.get("opponent_projections", [])),
-                    expected_utility=float(opt_data.get("expected_utility", 0.5)),
-                    risk_level=opt_data.get("risk_level", "medium"),
-                    best_case=opt_data.get("best_case", ""),
-                    worst_case=opt_data.get("worst_case", ""),
-                    future_projection=FutureProjection(
-                        promotion_timeline=opt_data.get("promotion_timeline", ""),
-                        expected_salary_trajectory=opt_data.get("salary_trajectory", ""),
-                        skill_acquisition_value=opt_data.get("skill_acquisition", ""),
-                        exit_value_2yr=opt_data.get("exit_value", ""),
-                        opportunity_cost=opt_data.get("opportunity_cost", ""),
-                        risk_of_overpay=opt_data.get("risk_of_overpay", ""),
-                    ) if opt_data.get("promotion_timeline") else None,
-                ))
-            evaluated.sort(key=lambda o: -o.expected_utility)
-
-            # Select top-ranked option (or match with decision data if available)
-            selected_action = decision_data.get("action") if decision_data else None
-            selected_salary = decision_data.get("salary_amount") if decision_data else None
-            selected_index = 0
-            if selected_action:
-                for i, opt in enumerate(evaluated):
-                    if opt.option.action_type == selected_action:
-                        opt_salary = opt.option.params.get("salary_amount") or opt.option.params.get("salary_offer")
-                        if selected_salary is None or opt_salary == selected_salary or abs((opt_salary or 0) - (selected_salary or 0)) <= 5:
-                            selected_index = i
-                            break
-
-            paragraphs = [p.strip() for p in raw.split("\n\n") if p.strip()]
-            situation = paragraphs[0] if paragraphs else ""
-            beliefs_part = paragraphs[1] if len(paragraphs) > 1 else ""
-
-            result = DeliberationResult(
-                situation_assessment=situation,
-                beliefs_summary=beliefs_part,
-                evaluated_options=evaluated,
-                selected_index=selected_index,
-                confidence=float(decision_data.get("confidence", 0.6)) if decision_data else 0.6,
-            )
+            yield _evaluate_options(raw, options_data)
         else:
-            result = _deliberate_rules(agent_role, state, private_view, persona)
-
-        yield {"type": "done", "result": deliberation_to_dict(result)}
+            yield _deliberate_rules(agent_role, state, private_view, persona)
 
     except Exception as exc:
         logger = __import__("logging").getLogger("game.deliberation")
         logger.warning("Streaming deliberation failed: %s", exc)
-        result = _deliberate_rules(agent_role, state, private_view, persona)
         yield {"type": "error", "message": str(exc)}
-        yield {"type": "done", "result": deliberation_to_dict(result)}
+        yield _deliberate_rules(agent_role, state, private_view, persona)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
