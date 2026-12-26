@@ -22,6 +22,7 @@ Design references:
 from __future__ import annotations
 
 import asyncio
+import random
 import uuid
 from copy import deepcopy
 from datetime import datetime
@@ -57,9 +58,7 @@ class BiddingGameEngine:
 
     def __init__(self, max_rounds: int = 8, seed: int | None = None):
         self.max_rounds = max_rounds
-        if seed is not None:
-            import random
-            random.seed(seed)
+        self.seed = seed
         self._type_inferrer = TypeInferrer()
         # Runtime references set during run()
         self._persona: Any = None
@@ -90,16 +89,19 @@ class BiddingGameEngine:
         Returns:
             GameResult with full negotiation history, payoffs, and analysis.
         """
+        # Start each simulation with its own random stream. Engine reuse (batch
+        # comparisons) and unrelated requests must not alter the next replay.
+        rng = random.Random(self.seed)
         # 1. Infer private types from observable data
         candidate_type = self._type_inferrer.infer_candidate_type(resume, strategy)
         hr_type = self._type_inferrer.infer_hr_type(job, market_condition)
-        interviewer_type = self._type_inferrer.infer_interviewer_type()
+        interviewer_type = self._type_inferrer.infer_interviewer_type(rng)
         market_type = self._type_inferrer.infer_market_type(market_condition, job)
 
         # 1.5 Generate HR persona and patience state
         from game.persona import generate_random_persona
         from game.patience import PatienceState
-        self._persona = generate_random_persona(seed=None)
+        self._persona = generate_random_persona(rng=rng)
         self._patience = PatienceState(hr_patience=self._persona.patience_baseline)
 
         # 2. Create players
@@ -144,7 +146,7 @@ class BiddingGameEngine:
         )
 
         # 3.5 Initialize InfoWar engine and deal hand
-        self._info_engine = InfoWarEngine()
+        self._info_engine = InfoWarEngine(rng)
         self._info_engine.deal_hand(state)
         self._info_results = []
 
@@ -187,7 +189,7 @@ class BiddingGameEngine:
             self._resolve_round(state, candidate_action, hr_action)
 
             # 4g. Update beliefs
-            self._update_all_beliefs(state, candidate_action, hr_action, market_action)
+            self._update_all_beliefs(state, candidate_action, hr_action)
 
             # 4h. Update patience
             self._update_patience(state, candidate_action, hr_action, resume, market_condition)
@@ -200,7 +202,7 @@ class BiddingGameEngine:
                 break
 
         # 5. Build result
-        result = self._build_result(state, game_id)
+        result = self._build_result(state, game_id, rng=rng)
         result.hr_persona = {
             "name": self._persona.name,
             "archetype": self._persona.archetype,
@@ -223,7 +225,6 @@ class BiddingGameEngine:
         state: GameState,
         candidate_action: AgentAction,
         hr_action: AgentAction,
-        market_action: AgentAction,
     ) -> None:
         """Update all players' beliefs after observing each other's actions."""
         from game.beliefs import (
@@ -462,7 +463,9 @@ class BiddingGameEngine:
 
     # ── Result construction ─────────────────────────────────────────────
 
-    def _build_result(self, state: GameState, game_id: str) -> GameResult:
+    def _build_result(
+        self, state: GameState, game_id: str, *, rng: random.Random | None = None,
+    ) -> GameResult:
         """Construct the final GameResult from terminal state."""
         outcome = state.public_status
         if outcome not in ("accepted", "rejected"):
@@ -514,7 +517,7 @@ class BiddingGameEngine:
 
         # Generate parallel universes
         from counterfactual.universes import generate_parallel_universes
-        result.parallel_universes = generate_parallel_universes(result, state)
+        result.parallel_universes = generate_parallel_universes(result, state, rng)
 
         return result
 

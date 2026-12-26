@@ -7,7 +7,9 @@ POST /jd/parse   — Parse natural language JD text into StructuredJob
 
 from __future__ import annotations
 
+import json
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 
 from fastapi import APIRouter, Form, HTTPException
@@ -21,10 +23,14 @@ from api.game_helpers import (
     serialize_pydantic as _serialize_pydantic,
     serialize_state as _serialize_state,
 )
+from game.deliberation import DeliberationResult, deliberate_steps, deliberation_to_dict
 from game.engine import BiddingGameEngine
 from game.equilibrium import EquilibriumSolver
+from game.players.base import PlayerConfig
+from game.players.hr import HRPlayer
+from game.players.market import MarketPlayer
 from input.resume_parser import parse_resume
-from models.schemas import AgentAction, StructuredJob, StructuredResume
+from models.schemas import AgentAction, GameState, StructuredJob, StructuredResume
 from api.session_store import get_store
 
 router = APIRouter(tags=["Game"])
@@ -59,23 +65,9 @@ def _append_round_insight(session: dict, insight: dict) -> None:
     session["round_insights"] = insights[-20:]
 
 
-def _deserialize_game_state(data: dict) -> "GameState":
+def _deserialize_game_state(data: dict) -> GameState:
     """Reconstruct GameState from serialized dict."""
-    from models.schemas import GameState
     return GameState.model_validate(data)
-
-
-def _deserialize_resume(data: dict) -> StructuredResume:
-    return StructuredResume.model_validate(data)
-
-
-def _deserialize_job(data: dict) -> StructuredJob:
-    return StructuredJob.model_validate(data)
-
-
-def _deserialize_persona(data: dict):
-    from game.persona import HRPersona
-    return HRPersona(**data)
 
 
 def _deserialize_patience(data: dict):
@@ -96,7 +88,6 @@ def _build_engine_from_session(session: dict) -> BiddingGameEngine:
     engine = BiddingGameEngine(max_rounds=session.get("max_rounds", 8))
     # Restore runtime refs
     from game.persona import HRPersona
-    from game.patience import PatienceState
     persona_data = session.get("persona")
     if persona_data:
         engine._persona = HRPersona(**persona_data)
@@ -250,146 +241,114 @@ async def init_game(request: GameInitRequest):
         return {"status": "error", "message": str(e)}
 
 
-@router.post("/game/act")
-async def game_act(request: GameActRequest):
-    """User submits their move as the candidate. System runs HR/Market/Interviewer responses."""
+@dataclass
+class _Turn:
+    """A working copy of a session. Only the transport commits it."""
+    session: dict
+    state: GameState
+    engine: BiddingGameEngine
+    candidate: AgentAction
+    hr: HRPlayer
+
+
+def _begin_turn(request: GameActRequest) -> _Turn:
     session = _load_session(request.session_id)
     if not session:
         raise HTTPException(status_code=400, detail="会话已过期，请重新开始")
+    if session.get("outcome"):
+        raise HTTPException(status_code=409, detail="谈判已结束，请查看复盘。")
 
-    try:
-        state = _deserialize_game_state(session["state"])
-        round_num = session["round"]
-        engine = _build_engine_from_session(session)
+    state = _deserialize_game_state(session["state"])
+    action_type, salary, reasoning = parse_candidate_message(
+        request.action_type, request.salary_amount, request.message,
+    )
+    if action_type == "accept" and not state.public_offer:
+        raise HTTPException(status_code=422, detail="当前没有HR报价，无法接受。请先提出你的薪资期望。")
+    if action_type == "counter_offer" and (salary is None or salary <= 0):
+        raise HTTPException(status_code=422, detail="还价需要指定正数薪资。")
 
-        action_type, salary_amount, reasoning = parse_candidate_message(
-            request.action_type,
-            request.salary_amount,
-            request.message,
-        )
+    candidate = AgentAction(
+        player="candidate",
+        action_type=action_type,
+        params={"salary_ask": salary} if salary else {},
+        reasoning=reasoning,
+        confidence=1.0,
+        round=state.round,
+        timestamp=datetime.now().isoformat(),
+    )
+    state.action_history.append(candidate)
+    engine = _build_engine_from_session(session)
+    hr = HRPlayer(state.hr_type, config=PlayerConfig(use_llm=True, model=session.get("model")))
+    if engine._persona:
+        hr.set_persona(engine._persona)
+    return _Turn(session, state, engine, candidate, hr)
 
-        # Validate action
-        if action_type == "accept" and not state.public_offer:
-            raise HTTPException(status_code=422, detail="当前没有HR报价，无法接受。请先提出你的薪资期望。")
-        if action_type == "counter_offer" and not salary_amount:
-            raise HTTPException(status_code=422, detail="还价需要指定薪资数额。")
 
-        # Build user's action as candidate
-        user_action = AgentAction(
-            player="candidate",
-            action_type=action_type,
-            params={"salary_ask": salary_amount} if salary_amount else {},
-            reasoning=reasoning,
-            confidence=1.0,
-            round=round_num,
-            timestamp=datetime.now().isoformat(),
-        )
-        state.action_history.append(user_action)
+def _advance_turn(turn: _Turn, hr_action: AgentAction) -> dict:
+    """Apply one pair of moves and prepare the same response for REST and SSE."""
+    session, state, engine = turn.session, turn.state, turn.engine
+    candidate = turn.candidate
+    state.action_history.append(hr_action)
+    engine._resolve_round(state, candidate, hr_action)
+    engine._update_all_beliefs(state, candidate, hr_action)
+    engine._update_patience(state, candidate, hr_action, state.resume, session.get("market_condition", "normal"))
+    state.round_snapshots.append(engine._snapshot(state))
+    insight = _build_round_insight(state, candidate, hr_action, engine)
+    _append_round_insight(session, insight)
 
-        # Run HR response with LLM deliberation
-        from game.players.base import PlayerConfig
-        from game.players.hr import HRPlayer
-        persona_data = session.get("persona")
-        model = session.get("model")
-        hr = HRPlayer(state.hr_type, config=PlayerConfig(use_llm=True, model=model))
-        if persona_data:
-            hr.set_persona(_deserialize_persona(persona_data))
-        hr_action = await hr.act(state, hr.get_private_view(state, "hr"))
-        state.action_history.append(hr_action)
-
-        # Resolve round
-        engine._resolve_round(state, user_action, hr_action)
-
-        # Update beliefs
-        from game.engine import BiddingGameEngine as BGE
-        BGE._update_all_beliefs(state, user_action, hr_action, state.action_history[-3] if len(state.action_history) >= 3 else user_action)
-
-        # Update patience
-        engine._update_patience(
-            state, user_action, hr_action,
-            _deserialize_resume(session["resume"]), session.get("market_condition", "normal")
-        )
-
-        # Snapshot
-        state.round_snapshots.append(engine._snapshot(state))
-        round_insight = _build_round_insight(state, user_action, hr_action, engine)
-        _append_round_insight(session, round_insight)
-
-        # Check termination
-        outcome = None
-        if engine._check_termination(state):
-            outcome = state.public_status
-        elif state.public_status in ("accepted", "rejected"):
-            outcome = state.public_status
-
-        session["outcome"] = outcome
-        session["round"] = round_num + 1
-        _persist_runtime_state(session, state, engine)
-
-        if outcome:
-            # Game over — build final result
-            result = engine._build_result(state, state.game_id)
-            solver = EquilibriumSolver()
-            eq = solver.solve(state)
-            # Store in session for debrief chat
-            session["final_result"] = result.model_dump()
-            session["equilibrium"] = eq.model_dump()
-            _persist_runtime_state(session, state, engine)
-            _save_session(request.session_id, session)
-            return {
-                "status": "ok",
-                "session_id": request.session_id,
-                "round": round_num + 1,
-                "phase": "finished",
-                "outcome": outcome,
-                "game_state": _serialize_state(state),
-                "final_result": result.model_dump(),
-                "equilibrium": eq.model_dump(),
-                "message": _outcome_message(outcome, state),
-                "termination_reason": getattr(state, "termination_reason", ""),
-                "info_cards": [c.model_dump() for c in state.candidate_hand],
-                "trust_state": state.trust_state.model_dump(),
-                "round_insight": round_insight,
-            }
-
-        # Continue to next round — market signal + candidate turn
-        round_num = state.round + 1
-        state.round = round_num
-
-        from game.players.market import MarketPlayer
-        market = MarketPlayer(state.market_type)
-        market_action = market.act_sync(state, market.get_private_view(state, "market"))
-        state.action_history.append(market_action)
-        engine._apply_market_signal(state, market_action)
-
-        # Extract HR deliberation for frontend
-        hr_deliberation = hr_action.params.get("_deliberation") if hr_action.params else None
-        patience_data = session.get("patience")
-        patience = _deserialize_patience(patience_data) if patience_data else None
-        last_patience_events = getattr(state, "patience_events", [])[-3:] if hasattr(state, "patience_events") else []
-
-        # Persist updated session
-        _persist_runtime_state(session, state, engine)
-        _save_session(request.session_id, session)
-
-        return {
-            "status": "ok",
-            "session_id": request.session_id,
-            "round": round_num,
-            "phase": "candidate_turn",
-            "game_state": _serialize_state(state),
-            "last_hr_action": hr_action.model_dump(),
-            "hr_deliberation": hr_deliberation,
-            "hr_patience": patience.hr_patience if patience else 1.0,
-            "patience_events": last_patience_events,
-            "prompt": _build_prompt(state, session.get("strategy", "balanced")),
-            "options": _build_options(state, session.get("strategy", "balanced")),
-            "info_cards": [c.model_dump() for c in state.candidate_hand],
-            "trust_state": state.trust_state.model_dump(),
-            "round_insight": round_insight,
+    finished = engine._check_termination(state)
+    session["round"] = state.round + 1
+    session["outcome"] = state.public_status if finished else None
+    if finished:
+        # The final state contains resume and job dates. Use JSON mode for
+        # both the saved result and the payload sent to the browser.
+        result = engine._build_result(state, state.game_id).model_dump(mode="json")
+        equilibrium = EquilibriumSolver().solve(state).model_dump(mode="json")
+        session.update(final_result=result, equilibrium=equilibrium)
+        response = {
+            "phase": "finished",
+            "outcome": session["outcome"],
+            "final_result": result,
+            "equilibrium": equilibrium,
+            "message": _outcome_message(session["outcome"], state),
+            "termination_reason": state.termination_reason,
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    else:
+        state.round = session["round"]
+        market = MarketPlayer(state.market_type)
+        signal = market.act_sync(state, market.get_private_view(state, "market"))
+        state.action_history.append(signal)
+        engine._apply_market_signal(state, signal)
+        strategy = session.get("strategy", "balanced")
+        response = {
+            "phase": "candidate_turn",
+            "last_hr_action": hr_action.model_dump(mode="json"),
+            "hr_deliberation": hr_action.params.get("_deliberation"),
+            "hr_patience": state.hr_patience,
+            "patience_events": state.patience_events[-3:],
+            "prompt": _build_prompt(state, strategy),
+            "options": _build_options(state, strategy),
+        }
+
+    _persist_runtime_state(session, state, engine)
+    return {
+        **response,
+        "round": session["round"],
+        "game_state": _serialize_state(state),
+        "info_cards": [card.model_dump(mode="json") for card in state.candidate_hand],
+        "trust_state": state.trust_state.model_dump(mode="json"),
+        "round_insight": insight,
+    }
+
+
+@router.post("/game/act")
+async def game_act(request: GameActRequest):
+    """Run the same negotiation turn as the streaming endpoint."""
+    turn = _begin_turn(request)
+    hr_action = await turn.hr.act(turn.state, turn.hr.get_private_view(turn.state, "hr"))
+    response = _advance_turn(turn, hr_action)
+    _save_session(request.session_id, turn.session)
+    return {"status": "ok", "session_id": request.session_id, **response}
 
 
 @router.post("/resume/parse")
@@ -538,162 +497,45 @@ async def get_game_state(session_id: str):
         return {"status": "error", "message": str(e)}
 
 
+def _sse(event: dict) -> str:
+    return "data: " + json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n\n"
+
+
 @router.post("/game/act/stream")
 async def game_act_stream(request: GameActRequest):
-    """SSE streaming variant of /game/act.
-
-    Streams HR deliberation in real-time so the frontend can render
-    the AI's thinking process as it happens, reducing perceived latency.
-    """
-    import json as _json
+    """Stream progress while HR decides, then commit exactly one turn."""
     from starlette.responses import StreamingResponse
 
-    session = _load_session(request.session_id)
-    if not session:
-        return {"status": "error", "message": "会话已过期，请重新开始"}
-
-    state = _deserialize_game_state(session["state"])
-    round_num = session["round"]
-
-    action_type, salary_amount, reasoning = parse_candidate_message(
-        request.action_type,
-        request.salary_amount,
-        request.message,
-    )
-
-    # Validate action
-    if action_type == "accept" and not state.public_offer:
-        return {"status": "error", "message": "当前没有HR报价，无法接受。请先提出你的薪资期望。"}
-    if action_type == "counter_offer" and not salary_amount:
-        return {"status": "error", "message": "还价需要指定薪资数额。"}
-
-    # Build user's action
-    user_action = AgentAction(
-        player="candidate",
-        action_type=action_type,
-        params={"salary_ask": salary_amount} if salary_amount else {},
-        reasoning=reasoning,
-        confidence=1.0,
-        round=round_num,
-        timestamp=datetime.now().isoformat(),
-    )
-    state.action_history.append(user_action)
-
-    model = session.get("model")
-    persona_data = session.get("persona")
-    persona = _deserialize_persona(persona_data) if persona_data else None
-    engine = _build_engine_from_session(session)
+    turn = _begin_turn(request)
 
     async def event_stream():
-        from game.players.hr import HRPlayer as _HRPlayer
         try:
-            # Build HR private view
-            hr = _HRPlayer(state.hr_type)
-            if persona:
-                hr.set_persona(persona)
-            private_view = hr.get_private_view(state, "hr")
-
-            # Stream HR deliberation and capture the final result
-            # (avoids a redundant second LLM call)
-            from game.deliberation import deliberate_stream
-            deliberation_data = None
-            async for event in deliberate_stream(
+            view = turn.hr.get_private_view(turn.state, "hr")
+            hr_action = None
+            async for step in deliberate_steps(
                 agent_role="hr",
-                state=state,
-                private_view=private_view,
-                persona=persona,
-                model=model,
+                state=turn.state,
+                private_view=view,
+                persona=turn.engine._persona,
+                model=turn.session.get("model"),
             ):
-                yield f"data: {_json.dumps(event, ensure_ascii=False)}\n\n"
-                if event.get("type") == "done":
-                    deliberation_data = event.get("result")
-
-            # Build hr_action directly from streamed deliberation result
-            if deliberation_data:
-                options = deliberation_data.get("options", [])
-                idx = deliberation_data.get("selected_index", 0)
-                if 0 <= idx < len(options):
-                    opt = options[idx]
-                    salary = opt.get("salary")
-                    proj = (opt.get("opponent_projections") or [{}])[0]
-                    hr_action = AgentAction(
-                        player="hr",
-                        action_type=opt.get("action", "counter_offer"),
-                        params={"salary_offer": salary} if salary else opt,
-                        reasoning=proj.get("reasoning", "") or f"选择：{opt.get('label', '')}（EU={opt.get('expected_utility', 0.5):.2f}）",
-                        confidence=deliberation_data.get("confidence", 0.6),
-                        round=round_num,
-                        timestamp=datetime.now().isoformat(),
-                    )
-                    hr_action.params["_deliberation"] = deliberation_data
+                if isinstance(step, DeliberationResult):
+                    hr_action = turn.hr.action_from_deliberation(turn.state, step)
+                    yield _sse({"type": "done", "result": deliberation_to_dict(step)})
                 else:
-                    hr_action = hr.act_sync(state, private_view)
-            else:
-                hr_action = hr.act_sync(state, private_view)
+                    yield _sse(step)
 
-            state.action_history.append(hr_action)
-
-            # Resolve round
-            engine._resolve_round(state, user_action, hr_action)
-
-            # Update beliefs
-            from game.engine import BiddingGameEngine as BGE
-            BGE._update_all_beliefs(state, user_action, hr_action, state.action_history[-3] if len(state.action_history) >= 3 else user_action)
-
-            # Update patience
-            engine._update_patience(
-                state, user_action, hr_action,
-                _deserialize_resume(session["resume"]), session.get("market_condition", "normal")
-            )
-
-            # Snapshot
-            state.round_snapshots.append(engine._snapshot(state))
-            round_insight = _build_round_insight(state, user_action, hr_action, engine)
-            _append_round_insight(session, round_insight)
-
-            # Check termination
-            outcome = None
-            if engine._check_termination(state):
-                outcome = state.public_status
-            elif state.public_status in ("accepted", "rejected"):
-                outcome = state.public_status
-
-            session["outcome"] = outcome
-            session["round"] = round_num + 1
-            _persist_runtime_state(session, state, engine)
-
-            if outcome:
-                result_obj = engine._build_result(state, state.game_id)
-                solver = EquilibriumSolver()
-                eq = solver.solve(state)
-                session["final_result"] = result_obj.model_dump()
-                session["equilibrium"] = eq.model_dump()
-                _persist_runtime_state(session, state, engine)
-                _save_session(request.session_id, session)
-                yield f"data: {_json.dumps({'type': 'game_over', 'outcome': outcome, 'game_state': _serialize_state(state), 'final_result': result_obj.model_dump(), 'equilibrium': eq.model_dump(), 'message': _outcome_message(outcome, state), 'termination_reason': getattr(state, 'termination_reason', ''), 'info_cards': [c.model_dump() for c in state.candidate_hand], 'trust_state': state.trust_state.model_dump(), 'round_insight': round_insight}, ensure_ascii=False)}\n\n"
-            else:
-                # Continue to next round
-                next_round = state.round + 1
-                state.round = next_round
-
-                from game.players.market import MarketPlayer
-                market = MarketPlayer(state.market_type)
-                market_action = market.act_sync(state, market.get_private_view(state, "market"))
-                state.action_history.append(market_action)
-                engine._apply_market_signal(state, market_action)
-
-                hr_deliberation = hr_action.params.get("_deliberation") if hr_action.params else None
-                patience_data = session.get("patience")
-                patience = _deserialize_patience(patience_data) if patience_data else None
-                last_patience_events = getattr(state, "patience_events", [])[-3:] if hasattr(state, "patience_events") else []
-
-                _persist_runtime_state(session, state, engine)
-                _save_session(request.session_id, session)
-
-                yield f"data: {_json.dumps({'type': 'round_complete', 'round': next_round, 'phase': 'candidate_turn', 'game_state': _serialize_state(state), 'last_hr_action': hr_action.model_dump(), 'hr_deliberation': hr_deliberation, 'hr_patience': engine._patience.hr_patience if getattr(engine, '_patience', None) else (patience.hr_patience if patience else 1.0), 'patience_events': last_patience_events, 'prompt': _build_prompt(state, session.get('strategy', 'balanced')), 'options': _build_options(state, session.get('strategy', 'balanced')), 'info_cards': [c.model_dump() for c in state.candidate_hand], 'trust_state': state.trust_state.model_dump(), 'round_insight': round_insight}, ensure_ascii=False)}\n\n"
-
+            if hr_action is None:
+                hr_action = turn.hr.act_sync(turn.state, view)
+            response = _advance_turn(turn, hr_action)
+            event_type = "game_over" if response["phase"] == "finished" else "round_complete"
+            # Encode before saving: a serialization error must not advance
+            # the stored session while the client only sees an error.
+            frame = _sse({"type": event_type, **response})
+            _save_session(request.session_id, turn.session)
+            yield frame
         except Exception as exc:
-            yield f"data: {_json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+            yield _sse({"type": "error", "message": str(exc)})
 
     return StreamingResponse(
         event_stream(),
@@ -719,7 +561,7 @@ async def _run_round_0(engine, resume, job, market, strategy, model: str | None 
 
     from game.persona import generate_random_persona
     from game.patience import PatienceState
-    from models.schemas import BeliefState, GameState
+    from models.schemas import BeliefState
 
     # Generate persona and patience (adjusted by screening tier)
     persona = generate_random_persona()
@@ -759,10 +601,7 @@ async def _run_round_0(engine, resume, job, market, strategy, model: str | None 
     engine._info_engine = InfoWarEngine()
     engine._info_engine.deal_hand(state)
 
-    from game.players.base import PlayerConfig
-    from game.players.market import MarketPlayer
     from game.players.interviewer import InterviewerPlayer
-    from game.players.hr import HRPlayer
 
     # Enable LLM for all agents — deliberation engine now drives quality
     cfg = PlayerConfig(use_llm=True, model=model)

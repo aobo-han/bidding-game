@@ -36,9 +36,10 @@ def generate_parallel_universes(
     if result.outcome not in ("accepted", "rejected"):
         return None
 
-    rng = rng or random.Random()
-    base_seed = hash(result.game_id) % (2**31)
-    rng.seed(base_seed)
+    # A seeded simulation supplies its own stream. For an interactive session
+    # the game ID is stable across workers, unlike Python's salted hash().
+    if rng is None:
+        rng = random.Random(result.game_id)
 
     final_salary = result.final_salary or 0
     job_level = state.job.level or "P6"

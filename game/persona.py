@@ -144,16 +144,20 @@ PERSONA_TEMPLATES: dict[str, dict] = {
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def generate_random_persona(seed: int | None = None) -> HRPersona:
+def generate_random_persona(
+    seed: int | None = None, *, rng: random.Random | None = None,
+) -> HRPersona:
     """Generate a random HR persona with parameter jitter for replay variety.
 
     Args:
         seed: Optional random seed for reproducibility.
+        rng: The simulation's random stream, if already initialized.
 
     Returns:
         A fully initialized HRPersona instance.
     """
-    rng = random.Random(seed)
+    if rng is None:
+        rng = random.Random(seed)
     archetype = rng.choice(list(PERSONA_TEMPLATES.keys()))
     t = PERSONA_TEMPLATES[archetype]
 
